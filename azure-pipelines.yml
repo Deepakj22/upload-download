@@ -1,58 +1,94 @@
 trigger:
-  batch: true
   branches:
     include:
       - main
-  tags:
-    include:
-      - v*
-  paths:
-    include:
-      - adh_knowledge_frontend/*
-      - adh_knowledge_frontend/**
-      - azure-pipelines.yml
 
-pr:
-  branches:
-    include:
-      - main
-  paths:
-    include:
-      - adh_knowledge_frontend/*
-      - adh_knowledge_frontend/**
-      - azure-pipelines.yml
-
-pool:
-  vmImage: ubuntu-latest
+parameters:
+  - name: approvalTaskAssignee
+    displayName: Assign approval task to (email, optional)
+    type: string
+    default: ' '
+  - name: closedStates
+    displayName: Work item states treated as closed (comma separated)
+    type: string
+    default: 'Closed,Done'
+  - name: pollIntervalSeconds
+    type: number
+    default: 30
 
 variables:
-  imageRepository: adh-knowledge-frontend
+  vmImage: ubuntu-latest
 
-steps:
-  - checkout: self
+stages:
+  - stage: Build
+    displayName: Build
+    jobs:
+      - job: Build
+        pool:
+          vmImage: $(vmImage)
+        steps:
+          - checkout: self
+          - pwsh: |
+              Write-Host "Building $(Build.Repository.Name) @ $(Build.SourceVersion)"
+          #     New-Item -ItemType Directory -Force -Path "$(Build.ArtifactStagingDirectory)/drop" | Out-Null
+          #     Copy-Item -Path "$(Build.SourcesDirectory)/*" -Destination "$(Build.ArtifactStagingDirectory)/drop" -Recurse -Exclude '.git'
+          #   displayName: Build
+          # - publish: $(Build.ArtifactStagingDirectory)/drop
+          #   artifact: drop
+          #   displayName: Publish artifact
 
-  # Pull requests build the image for validation without ACR credentials or publishing.
-  - task: Docker@2
-    displayName: Build Docker image (PR validation)
-    condition: eq(variables['Build.Reason'], 'PullRequest')
-    inputs:
-      command: build
-      repository: $(imageRepository)
-      Dockerfile: $(Build.SourcesDirectory)/adh_knowledge_frontend/Dockerfile
-      buildContext: $(Build.SourcesDirectory)/adh_knowledge_frontend
-      tags: $(Build.BuildId)
+  - stage: Deploy
+    displayName: Deploy
+    dependsOn: Build
+    condition: succeeded()
+    jobs:
+      - job: Deploy
+        pool:
+          vmImage: $(vmImage)
+        # Waiting on the task keeps the agent busy; raise this if approvals take longer.
+        timeoutInMinutes: 360
+        steps:
+          - checkout: none
+          - pwsh: |
+              $ErrorActionPreference = 'Stop'
+              $headers = @{ Authorization = "Bearer $env:SYSTEM_ACCESSTOKEN" }
+              $baseUrl = "$env:SYSTEM_COLLECTIONURI$([uri]::EscapeDataString($env:SYSTEM_TEAMPROJECT))/_apis/wit"
+              $closedStates = '${{ parameters.closedStates }}'.Split(',') | ForEach-Object { $_.Trim() }
+              $assignee = '${{ parameters.approvalTaskAssignee }}'.Trim()
+              $runUrl = "$env:SYSTEM_COLLECTIONURI$([uri]::EscapeDataString($env:SYSTEM_TEAMPROJECT))/_build/results?buildId=$env:BUILD_BUILDID"
 
-  # Create an ACR service connection named in the ACR_SERVICE_CONNECTION pipeline variable.
-  # Prefer workload identity federation and grant it AcrPush access to the target registry.
-  - task: Docker@2
-    displayName: Build and push Docker image to ACR
-    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), startsWith(variables['Build.SourceBranch'], 'refs/tags/v')))
-    inputs:
-      command: buildAndPush
-      containerRegistry: $(ACR_SERVICE_CONNECTION)
-      repository: $(imageRepository)
-      Dockerfile: $(Build.SourcesDirectory)/adh_knowledge_frontend/Dockerfile
-      buildContext: $(Build.SourcesDirectory)/adh_knowledge_frontend
-      tags: |
-        $(Build.BuildId)
-        $(Build.SourceBranchName)
+              $patch = @(
+                @{ op = 'add'; path = '/fields/System.Title'; value = "Approve deployment: $env:BUILD_DEFINITIONNAME #$env:BUILD_BUILDNUMBER" }
+                @{ op = 'add'; path = '/fields/System.Description'; value = "Close this task to let the pipeline continue.<br/>Run: <a href=`"$runUrl`">$runUrl</a>" }
+                @{ op = 'add'; path = '/relations/-'; value = @{ rel = 'ArtifactLink'; url = "vstfs:///Build/Build/$env:BUILD_BUILDID"; attributes = @{ name = 'Build' } } }
+              )
+              if ($assignee) {
+                $patch += @{ op = 'add'; path = '/fields/System.AssignedTo'; value = $assignee }
+              }
+
+              $task = Invoke-RestMethod -Method Post -Uri "$baseUrl/workitems/`$Task?api-version=7.1" `
+                -Headers $headers -ContentType 'application/json-patch+json' `
+                -Body (ConvertTo-Json -InputObject $patch -Depth 10)
+              Write-Host "Created task #$($task.id): $($task._links.html.href)"
+              Write-Host "##vso[task.setvariable variable=approvalTaskId;isOutput=true]$($task.id)"
+
+              while ($true) {
+                $state = (Invoke-RestMethod -Uri "$baseUrl/workitems/$($task.id)?fields=System.State&api-version=7.1" -Headers $headers).fields.'System.State'
+                if ($closedStates -contains $state) {
+                  Write-Host "Task #$($task.id) is '$state'. Continuing."
+                  break
+                }
+                if ($state -eq 'Removed') {
+                  Write-Host "##vso[task.logissue type=error]Task #$($task.id) was removed. Aborting deployment."
+                  exit 1
+                }
+                Write-Host "Task #$($task.id) is '$state'. Waiting ${{ parameters.pollIntervalSeconds }}s..."
+                Start-Sleep -Seconds ${{ parameters.pollIntervalSeconds }}
+              }
+            name: approvalGate
+            displayName: Create ADO task and wait until it is closed
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          - pwsh: |
+              Write-Host "Running Further steps"
+           
